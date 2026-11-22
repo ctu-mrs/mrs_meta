@@ -2057,7 +2057,13 @@ UAVHandler::validateReferenceArray(const mrs_msgs::srv::ValidateReferenceArray::
 
 void UAVHandler::sleep(const double &duration) {
 
-  clock_->sleep_for(std::chrono::duration<double>(duration));
+  // sleep_for() throws once the context is shut down (e.g., by SIGINT from launch_testing at the end of a
+  // test), which would abort the test process instead of letting the caller see !rclcpp::ok() and return
+  try {
+    clock_->sleep_for(std::chrono::duration<double>(duration));
+  }
+  catch (const std::runtime_error &e) {
+  }
 }
 
 //}
@@ -2066,7 +2072,13 @@ void UAVHandler::sleep(const double &duration) {
 
 void TestGeneric::sleep(const double &duration) {
 
-  clock_->sleep_for(std::chrono::duration<double>(duration));
+  // sleep_for() throws once the context is shut down (e.g., by SIGINT from launch_testing at the end of a
+  // test), which would abort the test process instead of letting the caller see !rclcpp::ok() and return
+  try {
+    clock_->sleep_for(std::chrono::duration<double>(duration));
+  }
+  catch (const std::runtime_error &e) {
+  }
 }
 
 //}
@@ -2321,9 +2333,10 @@ bool UAVHandler::mrsSystemReady(void) {
   bool got_constraint_manager_diag  = sh_constraint_manager_diag_.hasMsg();
   bool got_estimation_manager_diag  = sh_estim_manager_diag_.hasMsg();
   bool got_uav_state                = sh_uav_state_.hasMsg();
+  bool got_current_constraints      = sh_current_constraints_.hasMsg();
 
   return got_control_manager_diag && got_estimation_manager_diag && got_uav_manager_diag && got_gain_manager_diag && got_constraint_manager_diag &&
-         got_uav_state && got_safety_area_manager_diag;
+         got_uav_state && got_safety_area_manager_diag && got_current_constraints;
 }
 
 //}

@@ -37,6 +37,7 @@ mrs_uav_flightforge_simulator:
   # 4 -  CAVE
   # 5 -  ERDING_AIRBASE (only in the full version)
   # 6 -  TEMESVAR (only in the full version)
+  # "current" - keep the level already open in Unreal (custom maps, e.g. played from the editor)
   world_name: "valley"
 
   #  {"sunny", 0},
@@ -252,6 +253,13 @@ subscribers:
     enabled: false
 
   actuators_group_cmd:
+    enabled: false
+
+# IMU noise model of mrs_multirotor_simulator (its imu.yaml, which the launch file loads when the installed version has it):
+# off, so the IMU stays noiseless as before the model existed. Its default shaping filter, "measured_250hz", assumes
+# simulation_rate 250 Hz; this simulator steps at simulation_rate above.
+imu:
+  noise:
     enabled: false
 
 publishers:
