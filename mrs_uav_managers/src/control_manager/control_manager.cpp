@@ -255,6 +255,7 @@ private:
 
   std::atomic<bool> is_initialized_ = false;
   std::string       _uav_name_;
+  bool              _use_shared_tf_buffer_;
   std::string       _body_frame_;
 
   std::unique_ptr<mrs_lib::errorgraph::ErrorPublisher> error_publisher_;
@@ -869,10 +870,12 @@ private:
 
   bool              _rc_goto_enabled_               = false;
   std::atomic<bool> rc_goto_active_                 = false;
-  std::mutex        mutex_rc_goto_;  // serializes RC joystick (de)activation and the RC goto in timerJoystick()
   double            rc_joystick_channel_last_value_ = 0.5;
   bool              rc_joystick_channel_was_low_    = false;
   int               _rc_joystick_channel_           = 0;
+
+  // serializes the RC joystick (de)activation in callbackRC() and the RC goto in timerJoystick()
+  std::mutex mutex_rc_goto_;
 
   double _rc_horizontal_speed_ = 0;
   double _rc_vertical_speed_   = 0;
@@ -1078,6 +1081,7 @@ void ControlManager::initialize(void) {
   param_loader_->loadParam("uav_name", _uav_name_);
   param_loader_->loadParam("body_frame", _body_frame_);
   param_loader_->loadParam("enable_profiler", _profiler_enabled_);
+  param_loader_->loadParam("use_shared_tf_buffer", _use_shared_tf_buffer_, true);
   param_loader_->loadParam("uav_mass", _uav_mass_);
 
   if (_uav_mass_ <= 0.0) {
@@ -1301,7 +1305,10 @@ void ControlManager::initialize(void) {
 
   // | --------------------- tf transformer --------------------- |
 
-  transformer_ = std::make_shared<mrs_lib::Transformer>(node_);
+  RCLCPP_INFO(node_->get_logger(), "Shared TF buffer is: %s", _use_shared_tf_buffer_ ? "ON" : "OFF");
+
+  transformer_ = std::make_shared<mrs_lib::Transformer>(node_, _use_shared_tf_buffer_ ? mrs_lib::Transformer::buffer_mode_t::shared
+                                                                                      : mrs_lib::Transformer::buffer_mode_t::own);
   transformer_->setDefaultPrefix(_uav_name_);
   transformer_->retryLookupNewest(true);
 

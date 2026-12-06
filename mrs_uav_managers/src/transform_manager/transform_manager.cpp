@@ -93,6 +93,7 @@ private:
   std::string _custom_config_;
   std::string _platform_config_;
   std::string _world_config_;
+  bool        _use_shared_tf_buffer_;
 
   const std::string package_name_ = "mrs_uav_managers";
   const std::string nodelet_name_ = "TransformManager";
@@ -221,10 +222,10 @@ private:
   std::shared_ptr<TimerType>       timer_check_static_tfs_;
   void                             timerCheckStaticTfs();
 
-  std::atomic<bool> static_tfs_checked_    = false;
-  int               static_tfs_attempts_   = 0;
-  bool              got_rtk_antenna_tf_    = false;
-  bool              got_garmin_tf_         = false;
+  std::atomic<bool> static_tfs_checked_       = false;
+  int               static_tfs_attempts_      = 0;
+  bool              got_rtk_antenna_tf_       = false;
+  bool              got_garmin_tf_            = false;
   const int         _static_tfs_max_attempts_ = 20;
 
   // | ----------------- tf publishing routines ------------------ |
@@ -243,6 +244,7 @@ private:
     nans_in_utm,
     nans_in_rtk,
     transform_failure,
+    no_gnss_fix,
   };
 
   std::unique_ptr<mrs_lib::errorgraph::ErrorPublisher> error_publisher_;
@@ -282,9 +284,6 @@ void TransformManager::initialize() {
 
   broadcaster_        = std::make_shared<mrs_lib::TransformBroadcaster>(node_);
   static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(node_);
-
-  ch_->transformer = std::make_shared<mrs_lib::Transformer>(node_);
-  ch_->transformer->retryLookupNewest(true);
 
   mrs_lib::ParamLoader param_loader(node_);
 
@@ -337,6 +336,7 @@ void TransformManager::initialize() {
   const std::string yaml_prefix = "mrs_uav_managers/transform_manager/";
 
   param_loader.loadParam("uav_name", ch_->uav_name);
+  param_loader.loadParam("use_shared_tf_buffer", _use_shared_tf_buffer_, true);
 
   /*//{ initialize scope timer */
   param_loader.loadParam(yaml_prefix + "scope_timer/enabled", ch_->scope_timer.enabled);
@@ -665,6 +665,16 @@ void TransformManager::initialize() {
     error_publisher_->flushAndShutdown();
   }
 
+  // | --------------------- tf transformer --------------------- |
+
+  // the transform manager owns the TF buffer shared by the other managers in the same container
+  RCLCPP_INFO(node_->get_logger(), "Shared TF buffer is: %s", _use_shared_tf_buffer_ ? "ON (owner)" : "OFF");
+
+  ch_->transformer = std::make_shared<mrs_lib::Transformer>(node_, _use_shared_tf_buffer_ ? mrs_lib::Transformer::buffer_mode_t::shared_owner
+                                                                                          : mrs_lib::Transformer::buffer_mode_t::own);
+  ch_->transformer->retryLookupNewest(true);
+
+  // | -------------------- static tf checks -------------------- |
 
   if (isRtkUsed() || isGarminUsed()) {
 
@@ -1002,6 +1012,9 @@ void TransformManager::callbackGnss(const sensor_msgs::msg::NavSatFix::ConstShar
 
   if (msg->status.status == sensor_msgs::msg::NavSatStatus::STATUS_NO_FIX) {
     RCLCPP_ERROR_THROTTLE(node_->get_logger(), *clock_, 1000, "[%s]: NavSatFix has no GNSS fix!!!", getPrintName().c_str());
+    if (world_origin_use_home_position_ && !home_position_ready_) {
+      error_publisher_->addGeneralError(error_type_t::no_gnss_fix, "No GNSS fix for the home-position world origin.");
+    }
     return;
   }
 
@@ -1072,6 +1085,9 @@ void TransformManager::callbackRtkGps(const mrs_msgs::msg::RtkGps::ConstSharedPt
 
   if (msg->fix_type.fix_type != mrs_msgs::msg::RtkFixType::RTK_FIX) {
     RCLCPP_INFO_THROTTLE(node_->get_logger(), *clock_, 1000, "[%s] %s RTK FIX", getPrintName().c_str(), Support::waiting_for_string.c_str());
+    if (world_origin_use_home_position_ && !home_position_ready_) {
+      error_publisher_->addGeneralError(error_type_t::no_gnss_fix, "No RTK FIX for the home-position world origin.");
+    }
     return;
   }
 
@@ -1298,8 +1314,8 @@ void TransformManager::timerCheckStaticTfs() {
   }
 
   if (!garmin_ok) {
-    RCLCPP_ERROR(node_->get_logger(), "[%s]: The transform from FCU to GARMIN is not defined. Please provide static tf from %s to %s.",
-                 getPrintName().c_str(), ch_->frames.ns_fcu.c_str(), ns_garmin.c_str());
+    RCLCPP_ERROR(node_->get_logger(), "[%s]: The transform from FCU to GARMIN is not defined. Please provide static tf from %s to %s.", getPrintName().c_str(),
+                 ch_->frames.ns_fcu.c_str(), ns_garmin.c_str());
     error_publisher_->addOneshotError("Garmin TF not available.");
   }
 

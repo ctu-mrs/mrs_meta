@@ -1016,7 +1016,7 @@ void MrsUavPx4Api::timeoutMavrosState(void) {
 
     report("FCU is not connected");
 
-  } else if (time.seconds() > _mavros_state_warning_delay_) {
+  } else if (!_simulation_ && time.seconds() > _mavros_state_warning_delay_) {
 
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *clock_, 1000,
                          "--------------------------------------------------------------------------------------------------------------");

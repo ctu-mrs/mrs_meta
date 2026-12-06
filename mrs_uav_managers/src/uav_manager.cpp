@@ -112,6 +112,7 @@ private:
 
   bool                                                 is_initialized_ = false;
   std::string                                          _uav_name_;
+  bool                                                 _use_shared_tf_buffer_;
   std::unique_ptr<mrs_lib::errorgraph::ErrorPublisher> error_publisher_;
 
 public:
@@ -250,6 +251,8 @@ public:
   std::tuple<bool, std::string> landImpl(void);
   std::tuple<bool, std::string> landWithDescendImpl(void);
   std::tuple<bool, std::string> midairActivationImpl(void);
+
+  bool isAglHeightUnused(void);
 
   // saved takeoff coordinates and allows to land there again
   mrs_msgs::msg::ReferenceStamped land_there_reference_;
@@ -433,6 +436,7 @@ void UavManager::initialize() {
   // params passed from the launch file are not prefixed
   param_loader.loadParam("uav_name", _uav_name_);
   param_loader.loadParam("enable_profiler", _profiler_enabled_);
+  param_loader.loadParam("use_shared_tf_buffer", _use_shared_tf_buffer_, true);
   param_loader.loadParam("uav_mass", _uav_mass_);
 
   // preinitialize the uav mass for landing detection, important!
@@ -522,7 +526,10 @@ void UavManager::initialize() {
 
   // | --------------------- tf transformer --------------------- |
 
-  transformer_ = std::make_shared<mrs_lib::Transformer>(node_);
+  RCLCPP_INFO(node_->get_logger(), "Shared TF buffer is: %s", _use_shared_tf_buffer_ ? "ON" : "OFF");
+
+  transformer_ = std::make_shared<mrs_lib::Transformer>(node_, _use_shared_tf_buffer_ ? mrs_lib::Transformer::buffer_mode_t::shared
+                                                                                      : mrs_lib::Transformer::buffer_mode_t::own);
   transformer_->setDefaultPrefix(_uav_name_);
   transformer_->retryLookupNewest(true);
 
@@ -1051,6 +1058,12 @@ void UavManager::timerMaxHeight() {
   mrs_lib::Routine    profiler_routine = profiler_.createRoutine("timerMaxHeight");
   mrs_lib::ScopeTimer timer            = mrs_lib::ScopeTimer(node_, "UavManager::timerMaxHeight", scope_timer_logger_, scope_timer_enabled_);
 
+  // without an AGL height estimator there is no height to check: the check is inactive, not waiting for EstimationManager
+  if (isAglHeightUnused()) {
+    RCLCPP_WARN_ONCE(node_->get_logger(), "max height check inactive: no AGL height estimator (estimation_manager/agl_height_estimator is empty)");
+    return;
+  }
+
   if (!sh_max_height_.hasMsg() || !sh_height_.hasMsg() || !sh_control_manager_diag_.hasMsg() || !sh_odometry_.hasMsg()) {
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *clock_, 10000, "maxHeightTimer() not spinning, missing data");
 
@@ -1165,6 +1178,12 @@ void UavManager::timerMinHeight() {
 
   mrs_lib::Routine    profiler_routine = profiler_.createRoutine("timerMinHeight");
   mrs_lib::ScopeTimer timer            = mrs_lib::ScopeTimer(node_, "UavManager::timerMinHeight", scope_timer_logger_, scope_timer_enabled_);
+
+  // without an AGL height estimator there is no height to check: the check is inactive, not waiting for EstimationManager
+  if (isAglHeightUnused()) {
+    RCLCPP_WARN_ONCE(node_->get_logger(), "min height check inactive: no AGL height estimator (estimation_manager/agl_height_estimator is empty)");
+    return;
+  }
 
   if (!sh_odometry_.hasMsg() || !sh_height_.hasMsg() || !sh_control_manager_diag_.hasMsg() || !sh_odometry_.hasMsg()) {
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *clock_, 10000, "minHeightTimer() not spinning, missing data");
@@ -2597,6 +2616,17 @@ std::tuple<bool, std::string> UavManager::midairActivationImpl(void) {
   RCLCPP_INFO_STREAM_THROTTLE(node_->get_logger(), *clock_, 1000, "" << ss.str());
 
   return std::tuple(true, ss.str());
+}
+
+//}
+
+/* isAglHeightUnused() //{ */
+
+// EstimationManager reports "NOT_USED" as its AGL height estimator when none is configured; it then never publishes the AGL height.
+// Unknown (false) until its diagnostics arrive.
+bool UavManager::isAglHeightUnused(void) {
+  const auto diagnostics = sh_estimation_diagnostics_.peekMsg();
+  return diagnostics != nullptr && diagnostics->estimator_agl_height == "NOT_USED";
 }
 
 //}

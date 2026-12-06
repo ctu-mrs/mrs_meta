@@ -95,8 +95,7 @@ bool DiagnosticsSensorHandler::initialize(rclcpp::Node::SharedPtr &node, const s
   }
   qos_profile_.durability_volatile();
 
-  // Initialize timing
-  init_time_ = rclcpp::Clock(RCL_STEADY_TIME).now();
+  clock_ = node->get_clock();
   {
     std::scoped_lock lock(mutex_state_);
     state_ = RuntimeState{};
@@ -129,7 +128,7 @@ mrs_msgs::msg::SensorStatus DiagnosticsSensorHandler::updateStatus() {
     return ss;
   }
 
-  const rclcpp::Time now = rclcpp::Clock(RCL_STEADY_TIME).now();
+  const rclcpp::Time now = clock_->now();
 
   // Snapshot mutable runtime state once
   RuntimeState snapshot;
@@ -139,43 +138,24 @@ mrs_msgs::msg::SensorStatus DiagnosticsSensorHandler::updateStatus() {
   }
   const double measured_rate = getMeasuredRate();
 
-  // Grace period — don't report rate errors right after startup
-  if (isInGracePeriod(now)) {
-    ss.ready   = false;
-    ss.rate    = measured_rate;
-    ss.message = "Initializing (grace period)";
-    ss.level   = mrs_msgs::msg::SensorStatus::STALE;
-    ss.details = fill_details();
-    return ss;
-  }
-
   // No messages ever received
   if (snapshot.msg_count == 0) {
-    const double elapsed_since_init = (now - init_time_).seconds();
-    ss.ready                        = false;
-    ss.rate                         = 0.0;
-    ss.message                      = "No messages received for " + formatDecimal(elapsed_since_init) + " seconds since startup";
-    ss.level                        = mrs_msgs::msg::SensorStatus::ERROR;
-    mrs_lib::errorgraph::node_id_t source_node;
-    source_node.node      = expected_publisher_node_;
-    source_node.component = expected_publisher_component_;
-    error_publisher_->addWaitingForTopicError(topic_, source_node);
+    ss.ready   = false;
+    ss.rate    = 0.0;
+    ss.message = "No messages received";
+    ss.level   = mrs_msgs::msg::SensorStatus::ERROR;
     ss.details = fill_details();
     return ss;
   }
 
   // Topic gone silent — no message for 3x the expected period
-  if (!isTopicFresh(now, snapshot.last_msg_wall_time)) {
-    const double time_since_last = (now - snapshot.last_msg_wall_time).seconds();
+  if (!isTopicFresh(now, snapshot.last_msg_time)) {
+    const double time_since_last = (now - snapshot.last_msg_time).seconds();
     ss.ready                     = false;
     ss.rate                      = 0.0;
     ss.message                   = "No messages received for " + formatDecimal(time_since_last) + " seconds";
     ss.level                     = mrs_msgs::msg::SensorStatus::ERROR;
-    mrs_lib::errorgraph::node_id_t source_node;
-    source_node.node      = expected_publisher_node_;
-    source_node.component = expected_publisher_component_;
-    error_publisher_->addWaitingForTopicError(topic_, source_node);
-    ss.details = fill_details();
+    ss.details                   = fill_details();
     return ss;
   }
 
@@ -242,10 +222,31 @@ double DiagnosticsSensorHandler::getMeasuredRate() const {
 
 //}
 
-/* isInGracePeriod() //{ */
+/* reportMissingTopic() //{ */
 
-bool DiagnosticsSensorHandler::isInGracePeriod(const rclcpp::Time &now) const {
-  return (now - init_time_).seconds() < GRACE_PERIOD_S;
+void DiagnosticsSensorHandler::reportMissingTopic() {
+
+  if (!is_initialized_) {
+    return;
+  }
+
+  const rclcpp::Time now = clock_->now();
+
+  RuntimeState snapshot;
+  {
+    std::scoped_lock lock(mutex_state_);
+    snapshot = state_;
+  }
+
+  // Same conditions as the "No messages received" statuses of updateStatus()
+  if (snapshot.msg_count != 0 && isTopicFresh(now, snapshot.last_msg_time)) {
+    return;
+  }
+
+  mrs_lib::errorgraph::node_id_t source_node;
+  source_node.node      = expected_publisher_node_;
+  source_node.component = expected_publisher_component_;
+  error_publisher_->addWaitingForTopicError(topic_, source_node);
 }
 
 //}
@@ -269,11 +270,11 @@ bool DiagnosticsSensorHandler::isReporting(const rclcpp::Time &now, const rclcpp
 /* recordMessageReceived() //{ */
 
 void DiagnosticsSensorHandler::recordMessageReceived() {
-  const rclcpp::Time now = rclcpp::Clock(RCL_STEADY_TIME).now();
+  const rclcpp::Time now = clock_->now();
   rate_tracker_.record(now);
   std::scoped_lock lock(mutex_state_);
   state_.msg_count++;
-  state_.last_msg_wall_time = now;
+  state_.last_msg_time = now;
 }
 
 void DiagnosticsSensorHandler::recordMessageReceived(const std::string &frame_id) {

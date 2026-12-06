@@ -349,6 +349,7 @@ private:
   std::string _custom_config_;
   std::string _platform_config_;
   std::string _world_config_;
+  bool        _use_shared_tf_buffer_;
 
   // | -------------------- errorgraph -------------------- |
   enum class error_type_t : uint16_t
@@ -655,6 +656,8 @@ void EstimationManager::initialize() {
   }
 
   param_loader.loadParam("uav_name", ch_->uav_name);
+  param_loader.loadParam("use_shared_tf_buffer", _use_shared_tf_buffer_, true);
+  RCLCPP_INFO(node_->get_logger(), "Shared TF buffer is: %s", _use_shared_tf_buffer_ ? "ON" : "OFF");
 
   /*//{ load world_origin parameters */
 
@@ -686,7 +689,8 @@ void EstimationManager::initialize() {
   param_loader.loadParam("frame_id/rtk_antenna", ch_->frames.rtk_antenna);
   ch_->frames.ns_rtk_antenna = ch_->uav_name + "/" + ch_->frames.rtk_antenna;
 
-  ch_->transformer = std::make_shared<mrs_lib::Transformer>(node_);
+  ch_->transformer = std::make_shared<mrs_lib::Transformer>(node_, _use_shared_tf_buffer_ ? mrs_lib::Transformer::buffer_mode_t::shared
+                                                                                          : mrs_lib::Transformer::buffer_mode_t::own);
   ch_->transformer->retryLookupNewest(true);
 
   param_loader.loadParam("rate/diagnostics", ch_->desired_diagnostics_rate);
@@ -1007,7 +1011,19 @@ void EstimationManager::timerPublish() {
 
   if (!sm_->isInPublishableState()) {
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *clock_, 1000, "not publishing uav state in %s", sm_->getCurrentStateString().c_str());
-    error_publisher_->addGeneralError(error_type_t::invalid_state, "Not publishing uav state in " + sm_->getCurrentStateString() + ".");
+
+    // wait for the estimators instead of a general error, so the errorgraph shows their cause instead of this state
+    if (sm_->isInState(StateMachine::INITIALIZED_STATE)) {
+      if (!initial_estimator_->isRunning()) {
+        error_publisher_->addWaitingForNodeError({"EstimationManager", initial_estimator_->getPrintName()});
+      }
+      if (is_using_agl_estimator_ && !est_alt_agl_->isRunning()) {
+        error_publisher_->addWaitingForNodeError({"EstimationManager", est_alt_agl_->getPrintName()});
+      }
+    } else {
+      error_publisher_->addGeneralError(error_type_t::invalid_state, "Not publishing uav state in " + sm_->getCurrentStateString() + ".");
+    }
+
     return;
   }
 
@@ -1162,6 +1178,7 @@ void EstimationManager::timerPublishDiagnostics() {
     diagnostics.estimator_agl_height = est_alt_agl_name_;
     diagnostics.agl_height           = agl_height.value;
   } else {
+    // consumers such as UavManager read "NOT_USED" to know there is no AGL height
     diagnostics.estimator_agl_height = "NOT_USED";
     diagnostics.agl_height           = std::nanf("");
   }
