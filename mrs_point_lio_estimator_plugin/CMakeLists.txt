@@ -52,6 +52,14 @@ include_directories(
   ${mrs_lib_INCLUDE_DIRS}
 )
 
+set(TARGET_DEPENDENCIES
+  rclcpp::rclcpp
+  rclcpp_components::component
+  mrs_uav_managers::mrs_uav_managers
+  mrs_uav_state_estimators::mrs_uav_state_estimators
+  mrs_lib::mrs_lib
+)
+
 ###########
 ## Build ##
 ###########
@@ -62,8 +70,8 @@ add_library(MrsPointLioEstimator_Estimator SHARED
   src/point_lio_plugin.cpp
 )
 
-ament_target_dependencies(MrsPointLioEstimator_Estimator
-  ${DEPENDENCIES}
+target_link_libraries(MrsPointLioEstimator_Estimator
+  ${TARGET_DEPENDENCIES}
 )
 
 target_compile_definitions(MrsPointLioEstimator_Estimator PRIVATE USE_ROS_TIMER=${USE_ROS_TIMER})
@@ -74,8 +82,8 @@ add_library(MrsPointLioEstimator_Estimator2 SHARED
   src/point_lio_plugin_2.cpp
 )
 
-ament_target_dependencies(MrsPointLioEstimator_Estimator2
-  ${DEPENDENCIES}
+target_link_libraries(MrsPointLioEstimator_Estimator2
+  ${TARGET_DEPENDENCIES}
 )
 
 target_compile_definitions(MrsPointLioEstimator_Estimator2 PRIVATE USE_ROS_TIMER=${USE_ROS_TIMER})

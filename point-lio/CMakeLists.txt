@@ -65,8 +65,26 @@ add_library(PointLIO_PointLIO SHARED
   src/estimator.cpp
 )
 
-ament_target_dependencies(PointLIO_PointLIO
-  ${DEPENDENCIES}
+target_link_libraries(PointLIO_PointLIO
+  rclcpp::rclcpp
+  rclcpp_components::component
+  ${geometry_msgs_TARGETS}
+  ${nav_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
+  ${std_msgs_TARGETS}
+  tf2_ros::tf2_ros
+  ${livox_ros_driver2_TARGETS}
+  Eigen3::Eigen
+  ${PCL_LIBRARIES}
+  pcl_ros::pcl_ros_tf
+  mrs_lib::mrs_lib
+  ${backward_ros_LIBRARIES}
+)
+
+target_include_directories(PointLIO_PointLIO
+  PRIVATE
+    ${PCL_INCLUDE_DIRS}
+    ${backward_ros_INCLUDE_DIRS}
 )
 
 rclcpp_components_register_nodes(PointLIO_PointLIO PLUGIN "point_lio::PointLio" EXECUTABLE PointLIO_PointLIO)

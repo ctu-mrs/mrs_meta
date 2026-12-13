@@ -122,7 +122,8 @@ This page is describing the upcoming ROS2 version of the MRS UAV System (however
   * `uav_state` (`mrs_msgs/State`): one UAV state derived from the HW API status and the ControlManager diagnostics:
     * `UNKNOWN`, `NO_LINK`, `DISARMED`, `ARMED`, `OFFBOARD` (on the ground),
     * `MANUAL` (not offboard and the HW API reports the UAV airborne: a pilot or the autopilot flies, not the MRS UAV System),
-    * `TAKEOFF`, `HOVER`, `GOTO`, `TRAJECTORY`, `LAND`, `RC_MODE`, `MIDAIR` (mid-air activation),
+    * `TAKEOFF`, `HOVER`, `GOTO`, `TRAJECTORY`, `LAND`, `RC_MODE`,
+    * `MIDAIR` (mid-air activation: the tracker reports `STATE_MIDAIR_ACTIVATION`, whatever its name), `FLIP` (the FlipTracker is flipping),
     * `EHOVER`, `ELAND`, `FAILSAFE` (emergencies),
     * the rules are described in the [DiagnosticsManager README](https://github.com/ctu-mrs/mrs_uav_managers/blob/ros2/src/diagnostics_manager/README.md)
   * `general_robot_info`: results of the preflight checks, `ready_for_automatic_takeoff`, `missing_for_automatic_takeoff`, errors and the battery state
@@ -131,7 +132,7 @@ This page is describing the upcoming ROS2 version of the MRS UAV System (however
   * `state_estimation_info`: local and global pose, velocity, active and available estimators
   * `system_health_info`: CPU, RAM and disk of the onboard computer, rates of the HW API, ControlManager and state estimation, and the status of the sensors
   * `collision_avoidance_info`: state of the collision avoidance and the bumper
-* preflight checks (the same as in the [Autostart](../40-autostart/index.md)):
+* preflight checks (the [Autostart](../40-autostart/index.md) waits for them):
   * mandatory: the UAV position is inside the safety area,
   * optional: maximum speed, maximum height above the ground, maximum gyro rates, data on given topics,
   * configured in [`preflight_check.yaml`](https://github.com/ctu-mrs/mrs_uav_managers/blob/ros2/config/public/diagnostics_manager/preflight_check.yaml)

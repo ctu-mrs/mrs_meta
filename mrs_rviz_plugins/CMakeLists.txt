@@ -30,6 +30,10 @@ set(DEPENDENCIES
   std_msgs
   )
 
+# Ubuntu 26.04's VTK links VTK::jsoncpp to JsonCpp::JsonCpp without defining it, load jsoncpp's
+# own CMake config (which defines JsonCpp::JsonCpp) before PCL pulls in VTK
+find_package(jsoncpp QUIET)
+
 foreach(DEP IN LISTS DEPENDENCIES)
   find_package(${DEP} REQUIRED)
 endforeach()
@@ -150,37 +154,25 @@ target_include_directories(MrsRvizPlugins_TexturedMeshDisplay PUBLIC
   ${OpenCV_INCLUDE_DIRS}
 )
 
-if($ENV{ROS_DISTRO} STREQUAL "lyrical")
-  target_link_libraries(MrsRvizPlugins_TexturedMeshDisplay
-    pluginlib::pluginlib
-    rviz_common::rviz_common
-    ${rviz_ogre_vendor_TARGETS}
-    ${mrs_msgs_TARGETS}
-    ${pcl_msgs_TARGETS}
-    image_transport::image_transport
-    cv_bridge::cv_bridge
-    pcl_conversions::pcl_conversions
-    rclcpp::rclcpp
-    message_filters::message_filters
-    ${sensor_msgs_TARGETS}
-    ${std_msgs_TARGETS}
+target_link_libraries(MrsRvizPlugins_TexturedMeshDisplay
+  pluginlib::pluginlib
+  rviz_common::rviz_common
+  rviz_ogre_vendor::OgreMain
+  ${mrs_msgs_TARGETS}
+  ${pcl_msgs_TARGETS}
+  image_transport::image_transport
+  cv_bridge::cv_bridge
+  ${pcl_conversions_TARGETS}
+  ${pcl_conversions_LIBRARIES}
+  rclcpp::rclcpp
+  message_filters::message_filters
+  ${sensor_msgs_TARGETS}
+  ${std_msgs_TARGETS}
 )
-elseif($ENV{ROS_DISTRO} STREQUAL "jazzy")
-  ament_target_dependencies(MrsRvizPlugins_TexturedMeshDisplay
-    pluginlib
-    rviz_common
-    rviz_ogre_vendor
-    mrs_msgs
-    pcl_msgs
-    image_transport
-    cv_bridge
-    pcl_conversions
-    rclcpp
-    message_filters
-    sensor_msgs
-    std_msgs
+
+target_include_directories(MrsRvizPlugins_TexturedMeshDisplay PUBLIC
+  ${pcl_conversions_INCLUDE_DIRS}
 )
-endif()
 
 target_link_libraries(MrsRvizPlugins_TexturedMeshDisplay
   ${QT_LIBRARIES}
