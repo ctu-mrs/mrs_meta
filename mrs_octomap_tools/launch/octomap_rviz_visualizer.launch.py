@@ -16,6 +16,9 @@ from launch.substitutions import (
         )
 
 from ament_index_python.packages import get_package_share_directory
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container('multi-threaded')
 
 def generate_launch_description():
 
@@ -194,9 +197,9 @@ def generate_launch_description():
         namespace=uav_name,
         name=[node_name, '_container'],
         package='rclcpp_components',
-        executable='component_container_mt',
+        executable=container_executable,
         output='screen',
-        arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level')],
+        arguments=container_arguments + ['--ros-args', '--log-level', LaunchConfiguration('log_level')],
         composable_node_descriptions=[visualizer_node],
         condition=IfCondition(standalone)
     ))

@@ -7,10 +7,13 @@ from launch_ros.actions import ComposableNodeContainer, LoadComposableNodes
 from launch_ros.descriptions import ComposableNode
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container("multi-threaded")
 
 
-def get_type(sensor: str) -> int:
+def get_type(sensor: LaunchConfiguration) -> PythonExpression:
     type_map = {
         '': 0,
         'unknown': 0,
@@ -20,7 +23,8 @@ def get_type(sensor: str) -> int:
         'lidar_3d': 4,
     }
 
-    return type_map.get(sensor, 0)
+    # The sensor type is only known at launch time
+    return PythonExpression([str(type_map), '.get("', sensor, '", 0)'])
 
 
 def generate_launch_description():
@@ -135,7 +139,7 @@ def generate_launch_description():
         package=pkg_name,
         plugin=pkg_name + "::SensorInfo",
         namespace=uav_name,
-        name="sensor_info_" + name,
+        name=["sensor_info_", name],
         parameters=[
             {"use_sim_time": use_sim_time},
             {"name": name},
@@ -162,9 +166,9 @@ def generate_launch_description():
         namespace=uav_name,
         name=namespace + "_container",
         package="rclcpp_components",
-        executable="component_container_mt",
+        executable=container_executable,
         output="screen",
-        arguments=["--ros-args", "--log-level", LaunchConfiguration("log_level")],
+        arguments=container_arguments + ["--ros-args", "--log-level", LaunchConfiguration("log_level")],
         composable_node_descriptions=[default_node],
         condition=IfCondition(standalone),
     )

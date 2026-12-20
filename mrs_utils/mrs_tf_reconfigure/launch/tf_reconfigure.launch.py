@@ -8,6 +8,9 @@ from launch_ros.descriptions import ComposableNode
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container('multi-threaded')
 
 def generate_launch_description():
 
@@ -112,9 +115,9 @@ def generate_launch_description():
         namespace=uav_name,
         name=namespace+'_container',
         package='rclcpp_components',
-        executable='component_container_mt',
+        executable=container_executable,
         output="screen",
-        arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level')],
+        arguments=container_arguments + ['--ros-args', '--log-level', LaunchConfiguration('log_level')],
         # prefix=['debug_roslaunch ' + os.ttyname(sys.stdout.fileno())],
         composable_node_descriptions=[default_node],
         condition=IfCondition(standalone)

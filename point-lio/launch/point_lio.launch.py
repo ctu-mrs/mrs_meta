@@ -18,6 +18,9 @@ import sys
 import launch
 
 import os
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container('multi-threaded')
 
 def generate_launch_description():
 
@@ -212,7 +215,8 @@ def generate_launch_description():
         namespace=uav_name,
         name=[node_name, "_container"],
         package='rclcpp_components',
-        executable='component_container_mt',
+        executable=container_executable,
+        arguments=container_arguments,
         output="screen",
         #prefix='xterm -e gdb -ex run --args',
         # prefix='gdb -ex run --args',

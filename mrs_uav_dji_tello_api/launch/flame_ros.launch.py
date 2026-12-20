@@ -9,6 +9,9 @@ from mrs_lib.remappings_custom_config_parser import RemappingsCustomConfigParser
 import launch
 
 import os
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container('events-cbg')
 
 def generate_launch_description():
 
@@ -77,7 +80,8 @@ def generate_launch_description():
         name='flame_container',
         namespace=uav_name,
         package='rclcpp_components',
-        executable='component_container_events_cbg',
+        executable=container_executable,
+        arguments=container_arguments,
         output="screen",
         #prefix='xterm -e gdb -ex run --args',
         # prefix='gdb -ex run --args',

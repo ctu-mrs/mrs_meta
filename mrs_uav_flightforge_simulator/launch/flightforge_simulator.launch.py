@@ -16,6 +16,9 @@ from launch.substitutions import (
 )
 
 from ament_index_python.packages import get_package_share_directory
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container('events-cbg')
 
 def generate_launch_description():
 
@@ -27,7 +30,7 @@ def generate_launch_description():
 
     namespace='flightforge_simulator'
 
-    mrs_simulator_path = get_package_share_directory("mrs_multirotor_simulator")
+    dynamics_simulator_path = get_package_share_directory("mrs_dynamics_simulator")
 
     # #{ custom_config
 
@@ -56,36 +59,13 @@ def generate_launch_description():
 
     # #{ configs
 
+    # the first file defining a key wins, the vehicle types load their own model configs
     config_files = [
-        # general configs
         pkg_share_path + '/config/flightforge_simulator.yaml',
-        # uavs to load
-        pkg_share_path + '/config/uavs.yaml',
-    ]
-
-    mrs_multirotor_simulator_uav_configs = [
-        # general configs
-        pkg_share_path + '/config/flightforge_simulator.yaml',
-        # uavs to load
-        pkg_share_path + '/config/uavs.yaml',
-        # general configs
-        mrs_simulator_path + '/config/controllers/attitude_controller.yaml',
-        mrs_simulator_path + '/config/controllers/rate_controller.yaml',
-        mrs_simulator_path + '/config/controllers/position_controller.yaml',
-        mrs_simulator_path + '/config/controllers/velocity_controller.yaml',
-        mrs_simulator_path + '/config/controllers/mixer.yaml',
-        # absent from mrs_multirotor_simulator before its IMU noise model
-        *[path for name in ['imu.yaml', 'imu_noise_filters.yaml']
-          for path in [mrs_simulator_path + '/config/' + name] if os.path.exists(path)],
-        # the UAV configs
-        mrs_simulator_path + '/config/uavs/a300.yaml',
-        mrs_simulator_path + '/config/uavs/f330.yaml',
-        mrs_simulator_path + '/config/uavs/f450.yaml',
-        mrs_simulator_path + '/config/uavs/f550.yaml',
-        mrs_simulator_path + '/config/uavs/naki.yaml',
-        mrs_simulator_path + '/config/uavs/robofly.yaml',
-        mrs_simulator_path + '/config/uavs/t650.yaml',
-        mrs_simulator_path + '/config/uavs/x500.yaml',
+        pkg_share_path + '/config/vehicles.yaml',
+        dynamics_simulator_path + '/config/dynamics_simulator.yaml',
+        dynamics_simulator_path + '/config/vehicles.yaml',
+        dynamics_simulator_path + '/config/imu_noise_filters.yaml',
     ]
 
     # #} end of configs
@@ -95,7 +75,8 @@ def generate_launch_description():
         namespace='',
         name=namespace+'_container',
         package='rclcpp_components',
-        executable='component_container_events_cbg',
+        executable=container_executable,
+        arguments=container_arguments,
         output="screen",
 
         # prefix=['debug_roslaunch ' + os.ttyname(sys.stdout.fileno())],
@@ -115,7 +96,6 @@ def generate_launch_description():
                 parameters=[
                     {'config_files': config_files},
                     {'custom_config': custom_config},
-                    {'uav_configs': mrs_multirotor_simulator_uav_configs},
                     {'use_sim_time': True},
                 ],
 

@@ -13,6 +13,9 @@ from launch.substitutions import (
 from launch_ros.actions import ComposableNodeContainer
 from launch_ros.descriptions import ComposableNode
 from ament_index_python.packages import get_package_share_directory
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container("multi-threaded")
 
 
 def generate_launch_description():
@@ -63,9 +66,12 @@ def generate_launch_description():
         )
     )
 
+    # os.ttyname() raises without a terminal, e.g. in tests or when started by a service
+    tty = os.ttyname(sys.stdout.fileno()) if sys.stdout.isatty() else ""
+
     debug = IfElseSubstitution(
         condition=PythonExpression(['"', debug, '" == "true"']),
-        if_value="debug_roslaunch " + os.ttyname(sys.stdout.fileno()),
+        if_value="debug_roslaunch " + tty,
         else_value="",
     )
 
@@ -156,11 +162,11 @@ def generate_launch_description():
         namespace=uav_name,
         name=namespace + "_container",
         package="rclcpp_components",
-        executable="component_container_mt",
+        executable=container_executable,
         output="screen",
         prefix=[debug],
         composable_node_descriptions=[node],
-        arguments=["--ros-args", "--log-level", LaunchConfiguration("log_level")],
+        arguments=container_arguments + ["--ros-args", "--log-level", LaunchConfiguration("log_level")],
     )
 
     ld.add_action(container)

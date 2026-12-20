@@ -33,6 +33,8 @@ private:
 
 SensorInfo::SensorInfo(const rclcpp::NodeOptions& options) : mrs_lib::Node("SensorInfo", options) {
 
+  node_ = this_node_ptr();
+
   RCLCPP_INFO(node_->get_logger(), "Initializing");
 
   // | ------------------------- params ------------------------- |

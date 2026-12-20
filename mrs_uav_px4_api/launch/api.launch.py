@@ -19,6 +19,9 @@ from ament_index_python.packages import get_package_share_directory
 
 from mrs_uav_px4_api.gazebo_spawner import wait_for_spawned_vehicle, spawner_configs
 from mrs_uav_px4_api.mavros import mavros_config_path, mavros_settings, mavros_components, mavros_standalone, mavros_namespace_rules
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container('events-cbg')
 
 
 # #{ hw_api_container(context, uav_name, use_sim_time, old_px4_fw, configs, custom_config, platform_config, simulation, mavros_odometry_in_topic, this_pkg_path)
@@ -99,7 +102,8 @@ def hw_api_container(context, uav_name, use_sim_time, old_px4_fw, configs, custo
         namespace=uav_name,
         name='hw_api_container',
         package='rclcpp_components',
-        executable='component_container_events_cbg',
+        executable=container_executable,
+        arguments=container_arguments,
         output='screen',
         **container_options,
         composable_node_descriptions=mavros_nodes + [hw_api_node],

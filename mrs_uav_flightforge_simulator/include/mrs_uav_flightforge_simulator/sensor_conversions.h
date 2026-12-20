@@ -34,6 +34,16 @@ sensor_msgs::msg::Image toColorImage(const cv::Mat& bgr, const std_msgs::msg::He
 
 sensor_msgs::msg::Image toInstanceImage(const cv::Mat& bgr, const std_msgs::msg::Header& header);
 
+// the instance camera's class per pixel (FlightForge writes the class id into the alpha), 8UC1, 0 where no instance;
+// nullopt when the frame has no alpha, is undecodable, or not width x height
+std::optional<cv::Mat> toClassIds(const flightforge::Image& image, int width, int height);
+
+// mono8 class ids (FlightForge's class tree, get_class_map)
+sensor_msgs::msg::Image toClassImage(const cv::Mat& ids, const std_msgs::msg::Header& header);
+
+// bgr8, a fixed colour per class id (black: none), for viewing
+sensor_msgs::msg::Image toClassColorImage(const cv::Mat& ids, const std_msgs::msg::Header& header);
+
 std::optional<sensor_msgs::msg::Image> toDepthImage(const std::vector<uint16_t>& mm, int width, int height, const std_msgs::msg::Header& header);
 
 //}
@@ -68,6 +78,8 @@ void applyStereoParams(const StereoParams& p, flightforge::wire::StereoCameraCon
 void applyEventParams(const EventParams& p, flightforge::wire::EventCameraConfigT& cfg);
 
 void applyLidarParams(const LidarParams& p, flightforge::wire::LidarConfigT& cfg);
+
+void applyLidarEnvironment(const LidarEnvironment& e, flightforge::wire::LidarConfigT& cfg);
 
 //}
 

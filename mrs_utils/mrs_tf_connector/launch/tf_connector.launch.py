@@ -10,6 +10,9 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, IfElseSubstitution, PythonExpression, PathJoinSubstitution, EnvironmentVariable
 
 from ament_index_python.packages import get_package_share_directory
+from mrs_lib import component_container
+
+container_executable, container_arguments = component_container("multi-threaded")
 
 
 def generate_launch_description():
@@ -131,9 +134,9 @@ def generate_launch_description():
         namespace="",
         name=namespace + "_container",
         package="rclcpp_components",
-        executable="component_container_mt",
+        executable=container_executable,
         output="screen",
-        arguments=["--ros-args", "--log-level", LaunchConfiguration("log_level")],
+        arguments=container_arguments + ["--ros-args", "--log-level", LaunchConfiguration("log_level")],
         # prefix=['debug_roslaunch ' + os.ttyname(sys.stdout.fileno())],
         composable_node_descriptions=[default_node],
         condition=IfCondition(standalone),

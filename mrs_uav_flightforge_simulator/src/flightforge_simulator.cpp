@@ -4,7 +4,11 @@
 
 #include <rclcpp/rclcpp.hpp>
 
-#include <mrs_multirotor_simulator/uav_system_ros.h>
+#include <pluginlib/class_loader.hpp>
+
+#include <mrs_dynamics_simulator/vehicle.h>
+#include <mrs_dynamics_simulator/imu_shaping_filters.h>
+#include <mrs_dynamics_simulator_vehicles/multirotor.h>
 
 #include <rosgraph_msgs/msg/clock.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -14,6 +18,7 @@
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
 
 #include <mrs_lib/param_loader.h>
+#include <mrs_lib/mutex.h>
 #include <mrs_lib/publisher_handler.h>
 #include <mrs_lib/timer_handler.h>
 #include <mrs_lib/scope_timer.h>
@@ -44,6 +49,7 @@
 #include <flight_forge_connector/robot_client.h>
 #include <flight_forge_connector/simulator_client.h>
 
+#include <mrs_uav_flightforge_simulator/rotors.h>
 #include <mrs_uav_flightforge_simulator/world.h>
 
 #include <pcl/point_types.h>
@@ -68,6 +74,7 @@
 #include <mrs_uav_flightforge_simulator/sensor_config.h>
 #include <mrs_uav_flightforge_simulator/sensor_conversions.h>
 #include <mrs_uav_flightforge_simulator/sensor_scheduler.h>
+#include <mrs_uav_flightforge_simulator/clock_map.h>
 #include <mrs_uav_flightforge_simulator/sensors.h>
 
 //}
@@ -176,7 +183,7 @@ private:
   int          lockstep_stride_      = 1;
   int          steps_since_lockstep_ = 0;
 
-  double       next_tick_wall_ = 0;
+  LockstepPacer lockstep_pacer_;
   double       main_timer_rtf_ = 0;
 
   std::atomic<bool> shutting_down_{false};
@@ -202,7 +209,7 @@ private:
   void                                              registerLidar(size_t uav, LidarSensor s, const std::string& topic);
 
   void dispatchDueSensors(double sim_time);
-  void sendStaticTf(const std::string& uav_name, const std::string& frame, const Mount& mount, bool optical);
+  void sendStaticTf(size_t uav, const std::string& frame, const Mount& mount, bool optical);
 
   void fetchCamera(size_t uav, size_t i);
   void fetchFisheye(size_t uav, size_t i);
@@ -242,7 +249,15 @@ private:
 
   // | ------------------------- system ------------------------- |
 
-  std::vector<std::unique_ptr<mrs_multirotor_simulator::UavSystemRos>> uavs_;
+  std::shared_ptr<mrs_lib::ParamLoader>                                       param_loader_;
+  std::unique_ptr<pluginlib::ClassLoader<mrs_dynamics_simulator::Vehicle>> vehicle_loader_;
+  std::vector<std::shared_ptr<mrs_dynamics_simulator::Vehicle>>            uavs_;
+  std::vector<std::string>                                                 meshes_;
+  std::vector<std::string>                                                 body_frames_;
+  mrs_dynamics_simulator::Environment                                      environment_;
+
+  bool                                loadEnvironment(void);
+  mrs_dynamics_simulator::Environment environment(size_t uav);
 
   // | ------------------------- methods ------------------------ |
 
@@ -261,6 +276,13 @@ private:
   void updateUnrealPoses(const bool teleport_without_collision);
 
   flightforge::RobotState robotState(size_t uav);
+
+  bool send_rotor_speeds_ = true;
+
+  std::vector<std::shared_ptr<mrs_dynamics_simulator_vehicles::Multirotor>> multirotors_;
+  std::vector<std::optional<RotorMap>>                                      rotor_maps_;
+
+  void mapRotorsOf(size_t uav);
 
   void checkForCrash(void);
 
@@ -313,8 +335,12 @@ private:
   rclcpp::Time ueWorldTimeToSimtime(const double ue_world_time);
 
   std::mutex mutex_ue_world_offset_;
-  double     ue_world_offset_       = 0;  // ROS sim time minus UE world time
-  bool       ue_world_offset_valid_ = false;
+  ClockMap   ue_clock_;  // UE world time -> ROS sim time
+
+  bool ueClockValid() {
+    std::scoped_lock lock(mutex_ue_world_offset_);
+    return ue_clock_.valid();
+  }
 
   double                   flightforge_fps_ = 0;
   std::string              flightforge_world_level_name_enum_;
@@ -407,7 +433,8 @@ void FlightforgeSimulator::timerInit() {
   // the 400 Hz pose sync blocks on a game round trip and would starve the 1 Hz time sync
   cbgrp_unreal_sync_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
-  mrs_lib::ParamLoader param_loader(node_, node_->get_name());
+  param_loader_      = std::make_shared<mrs_lib::ParamLoader>(node_, node_->get_name());
+  auto& param_loader = *param_loader_;
 
   dynparam_mgr_ = std::make_shared<mrs_lib::DynparamMgr>(node_, mutex_drs_params_);
 
@@ -540,6 +567,7 @@ void FlightforgeSimulator::timerInit() {
   param_loader.loadParam(yaml_prefix + "weather_type", weather_type_);
   param_loader.loadParam(yaml_prefix + "graphics_settings", flightforge_graphics_settings_enum_);
   param_loader.loadParam(yaml_prefix + "uavs_mutual_visibility", uavs_mutual_visibility_);
+  param_loader.loadParam(yaml_prefix + "send_rotor_speeds", send_rotor_speeds_);
   param_loader.loadParam(yaml_prefix + "daytime/hour", daytime_hour_);
   param_loader.loadParam(yaml_prefix + "daytime/minute", daytime_minute_);
   param_loader.loadParam(yaml_prefix + "world_name", flightforge_world_level_name_enum_);
@@ -549,6 +577,12 @@ void FlightforgeSimulator::timerInit() {
 
   param_loader.loadParam("ground/enabled", ground_enabled_);
   param_loader.loadParam("ground/from_simulator", ground_from_simulator_);
+
+  if (!loadEnvironment()) {
+    RCLCPP_ERROR(node_->get_logger(), "could not load the environment!");
+    rclcpp::shutdown();
+    exit(1);
+  }
 
   ground_from_simulator_ = ground_enabled_ && ground_from_simulator_;
 
@@ -572,25 +606,65 @@ void FlightforgeSimulator::timerInit() {
 
   it_ = std::make_shared<image_transport::ImageTransport>(node_);
 
-  /* std::vector<std::string> uav_names; */
-  param_loader.loadParam("uav_names", uav_names);
+  param_loader.loadParam("vehicle_names", uav_names);
 
-  for (size_t i = 0; i < uav_names.size(); i++) {
+  vehicle_loader_ = std::make_unique<pluginlib::ClassLoader<mrs_dynamics_simulator::Vehicle>>("mrs_dynamics_simulator", "mrs_dynamics_simulator::Vehicle");
 
-    std::string uav_name = uav_names.at(i);
+  auto common_handlers = std::make_shared<mrs_dynamics_simulator::VehicleCommonHandlers_t>();
 
-    RCLCPP_INFO(node_->get_logger(), "initializing '%s'", uav_name.c_str());
+  common_handlers->node                  = node_;
+  common_handlers->transform_broadcaster = tf_broadcaster_;
+  common_handlers->world_frame           = _world_frame_name_;
+  common_handlers->imu_shaping_filters   = std::make_shared<mrs_dynamics_simulator::ImuShapingFilters>(node_, param_loader);
 
-    mrs_multirotor_simulator::UavSystemRos_CommonHandlers_t common_handlers;
+  for (const auto& uav_name : uav_names) {
 
-    common_handlers.node                  = node_;
-    common_handlers.uav_name              = uav_name;
-    common_handlers.transform_broadcaster = tf_broadcaster_;
+    std::string plugin, model, mesh, body_frame;
 
-    uavs_.push_back(std::make_unique<mrs_multirotor_simulator::UavSystemRos>(common_handlers));
+    param_loader.loadParam(uav_name + "/plugin", plugin);
+    param_loader.loadParam(uav_name + "/model", model);
+    param_loader.loadParam(uav_name + "/mesh", mesh, model);
+    param_loader.loadParam(uav_name + "/body_frame", body_frame, std::string("fcu"));
+
+    if (!param_loader.loadedSuccessfully()) {
+      RCLCPP_ERROR(node_->get_logger(), "missing '%s/plugin' or '%s/model'", uav_name.c_str(), uav_name.c_str());
+      rclcpp::shutdown();
+      exit(1);
+    }
+
+    RCLCPP_INFO(node_->get_logger(), "initializing '%s', a '%s' of '%s'", uav_name.c_str(), model.c_str(), plugin.c_str());
+
+    std::shared_ptr<mrs_dynamics_simulator::Vehicle> vehicle;
+
+    try {
+      // linked for its rotor speeds, and pluginlib cannot create classes from a library it did not open itself
+      vehicle = plugin == "mrs_dynamics_simulator_vehicles::Multirotor" ? std::make_shared<mrs_dynamics_simulator_vehicles::Multirotor>()
+                                                                         : vehicle_loader_->createSharedInstance(plugin);
+    }
+    catch (pluginlib::PluginlibException& ex) {
+      RCLCPP_ERROR(node_->get_logger(), "could not load the vehicle plugin '%s' of '%s': %s", plugin.c_str(), uav_name.c_str(), ex.what());
+      rclcpp::shutdown();
+      exit(1);
+    }
+
+    auto private_handlers = std::make_shared<mrs_dynamics_simulator::VehiclePrivateHandlers_t>();
+
+    private_handlers->name                = uav_name;
+    private_handlers->model               = model;
+    private_handlers->parent_param_loader = param_loader_;
+
+    if (!vehicle->initialize(common_handlers, private_handlers)) {
+      RCLCPP_ERROR(node_->get_logger(), "could not initialize '%s'", uav_name.c_str());
+      rclcpp::shutdown();
+      exit(1);
+    }
+
+    uavs_.push_back(vehicle);
+    meshes_.push_back(mesh);
+    body_frames_.push_back(uav_name + "/" + body_frame);
   }
 
-  RCLCPP_INFO(node_->get_logger(), "all uavs initialized");
+  RCLCPP_INFO(node_->get_logger(), "all %zu vehicles initialized", uavs_.size());
 
   // | ----------- initialize the FlightForge connector ---------- |
 
@@ -756,7 +830,7 @@ void FlightforgeSimulator::timerInit() {
   applied_ground_z_.assign(uav_names.size(), std::numeric_limits<double>::quiet_NaN());
 
   for (size_t i = 0; i < uav_names.size(); i++) {
-    spawnRobot(i, "x500");
+    spawnRobot(i, meshes_[i]);
     setupSensors(i);
   }
 
@@ -917,13 +991,13 @@ void FlightforgeSimulator::timerMain() {
 
   if (lockstep_) {
 
-    const double wall = wall_clock_->now().seconds();
+    // never faster than the RTF over a Step's cycle, and a slow Step is not caught up afterwards (LockstepPacer)
+    const int ticks_per_cycle = lockstep_stride_ * int(std::lround(_clock_rate_ / _simulation_rate_));
 
-    if (wall < next_tick_wall_) {
+    if (!lockstep_pacer_.tryTick(wall_clock_->now().seconds(), _clock_rate_, mrs_lib::get_mutexed(mutex_drs_params_, drs_params_).realtime_factor,
+                                 ticks_per_cycle)) {
       return;
     }
-
-    next_tick_wall_ = std::max(next_tick_wall_ + 1.0 / (_clock_rate_ * mrs_lib::get_mutexed(mutex_drs_params_, drs_params_).realtime_factor), wall - 0.1);
   }
 
   // | ------------------ make simulation step ------------------ |
@@ -977,7 +1051,7 @@ void FlightforgeSimulator::timerMain() {
 
         const auto before = uavs_[i]->getState();
 
-        uavs_.at(i)->makeStep(dt_since_last_step, sim_time.seconds());
+        uavs_[i]->update(dt_since_last_step, sim_time, environment(i));
 
         if (crashed) {
           settleCrashed(i);
@@ -988,12 +1062,12 @@ void FlightforgeSimulator::timerMain() {
           continue;
         }
 
-        const auto   after    = uavs_[i]->getState();
-        const double ground_z = uavs_[i]->getParams().ground_z;
+        const auto& v_before  = before.velocity;
+        const bool  on_ground = uavs_[i]->getState().on_ground;
 
-        if (touchedDown(after.x(2), after.v(0), after.v(1), after.v(2), before.v(2), ground_z) && -before.v(2) > drs_params.max_touchdown_speed) {
+        if (touchedDown(before.on_ground, on_ground, v_before(2)) && -v_before(2) > drs_params.max_touchdown_speed) {
           char reason[128];
-          std::snprintf(reason, sizeof(reason), "hit the ground at %.2f m/s, faster than collisions/max_touchdown_speed (%.2f m/s)", -before.v(2),
+          std::snprintf(reason, sizeof(reason), "hit the ground at %.2f m/s, faster than collisions/max_touchdown_speed (%.2f m/s)", -v_before(2),
                         drs_params.max_touchdown_speed);
           crashUav(i, reason, false);
         }
@@ -1076,15 +1150,19 @@ void FlightforgeSimulator::timerStatus() {
                                            cbgrp_main_);
   }
 
-  // the sim's own clock drives Livox point counts and motion, so it must run at the ROS rate
-  if (!lockstep_ && std::abs(desired_rtf - flightforge_time_dilation_) > 0.01 * desired_rtf) {
+  // the sim's own clock drives Livox point counts and motion, so it must run at the ROS rate: the one this node reaches,
+  // when it falls clearly short of the desired one (the main timer cannot keep up)
+  const double dilation =
+      (!drs_params.paused && actual_rtf > 0.05 && actual_rtf < 0.9 * desired_rtf) ? actual_rtf : desired_rtf;
+
+  if (!lockstep_ && std::abs(dilation - flightforge_time_dilation_) > 0.01 * dilation) {
 
     std::scoped_lock lock(mutex_flightforge_);
 
-    if (const auto applied = ff_sim_->SetTimeDilation(desired_rtf)) {
+    if (const auto applied = ff_sim_->SetTimeDilation(dilation)) {
       flightforge_time_dilation_ = *applied;
     } else {
-      RCLCPP_ERROR(node_->get_logger(), "Failed to set the FlightForge time dilation to %.3f", desired_rtf);
+      RCLCPP_ERROR(node_->get_logger(), "Failed to set the FlightForge time dilation to %.3f", dilation);
     }
   }
 
@@ -1171,9 +1249,8 @@ void FlightforgeSimulator::timerTimeSync() {
 
   std::scoped_lock lock(mutex_ue_world_offset_);
 
-  // round-trip jitter would otherwise step stamps back
-  ue_world_offset_       = ue_world_offset_valid_ ? 0.9 * ue_world_offset_ + 0.1 * (ros_at_sample - time->sim_time) : ros_at_sample - time->sim_time;
-  ue_world_offset_valid_ = true;
+  // follows the two clocks' rate difference too, so stamps never step back (ClockMap)
+  ue_clock_.sample(ros_at_sample, time->sim_time);
 }
 
 //}
@@ -1243,10 +1320,10 @@ void FlightforgeSimulator::publishPoses(void) {
 
     geometry_msgs::msg::Pose pose;
 
-    pose.position.x  = state.x(0);
-    pose.position.y  = state.x(1);
-    pose.position.z  = state.x(2);
-    pose.orientation = mrs_lib::AttitudeConverter(state.R);
+    pose.position.x  = state.position(0);
+    pose.position.y  = state.position(1);
+    pose.position.z  = state.position(2);
+    pose.orientation = mrs_lib::AttitudeConverter(state.orientation);
 
     pose_array.poses.push_back(pose);
   }
@@ -1261,15 +1338,87 @@ void FlightforgeSimulator::publishPoses(void) {
 flightforge::RobotState FlightforgeSimulator::robotState(size_t uav) {
 
   const auto               state = uavs_[uav]->getState();
-  const Eigen::Quaterniond q(state.R);
+  const Eigen::Quaterniond q(state.orientation);
 
   flightforge::RobotState out;
 
-  out.base                  = flightforge::Pose{flightforge::Vec3{state.x(0), state.x(1), state.x(2)}, flightforge::Quat{q.x(), q.y(), q.z(), q.w()}};
-  out.base_linear_velocity  = flightforge::Vec3{state.v(0), state.v(1), state.v(2)};
-  out.base_angular_velocity = flightforge::Vec3{state.omega(0), state.omega(1), state.omega(2)};
+  const auto&              p = state.position;
+  const auto&              v = state.velocity;
+  const auto&              w = state.angular_velocity;
+
+  out.base                  = flightforge::Pose{flightforge::Vec3{p(0), p(1), p(2)}, flightforge::Quat{q.x(), q.y(), q.z(), q.w()}};
+  out.base_linear_velocity  = flightforge::Vec3{v(0), v(1), v(2)};
+  out.base_angular_velocity = flightforge::Vec3{w(0), w(1), w(2)};
+
+  if (uav < rotor_maps_.size() && rotor_maps_[uav]) {
+    const Eigen::VectorXd rpm = multirotors_[uav]->getMultirotorState().motor_rpm;
+    out.joint_velocities      = jointVelocities(*rotor_maps_[uav], std::vector<double>(rpm.data(), rpm.data() + rpm.size()));
+  }
 
   return out;
+}
+
+//}
+
+/* mapRotorsOf() //{ */
+
+void FlightforgeSimulator::mapRotorsOf(const size_t uav) {
+
+  multirotors_.resize(std::max(multirotors_.size(), uav + 1));
+  rotor_maps_.resize(std::max(rotor_maps_.size(), uav + 1));
+
+  const auto multirotor = std::dynamic_pointer_cast<mrs_dynamics_simulator_vehicles::Multirotor>(uavs_[uav]);
+
+  if (!send_rotor_speeds_ || !multirotor) {
+    return;
+  }
+
+  const std::string& uav_name    = uav_names[uav];
+  const auto         description = ff_robots_[uav]->GetDescription();
+
+  if (!description) {
+    RCLCPP_WARN(node_->get_logger(), "could not read the propellers of %s, they keep FlightForge's default spin: %s", uav_name.c_str(), description.error.c_str());
+    return;
+  }
+
+  std::vector<std::array<double, 2>> joints;
+
+  for (const auto& name : description->joint_names) {
+
+    const auto link = std::find_if(description->links.begin(), description->links.end(), [&name](const auto& l) { return l && l->name == name; });
+
+    if (link == description->links.end() || !(*link)->origin) {
+      RCLCPP_WARN(node_->get_logger(), "the joint '%s' of %s has no origin, its propellers keep FlightForge's default spin", name.c_str(), uav_name.c_str());
+      return;
+    }
+
+    const auto& at = (*link)->origin->position();
+    joints.push_back({at.x(), at.y()});
+  }
+
+  const Eigen::MatrixXd&       allocation = multirotor->getMultirotorParams().allocation_matrix;
+  std::vector<MotorAllocation> motors;
+
+  for (Eigen::Index m = 0; m < allocation.cols(); m++) {
+    motors.push_back({allocation(0, m), allocation(1, m), allocation(2, m)});
+  }
+
+  rotor_maps_[uav] = mapRotors(motors, joints);
+
+  if (!rotor_maps_[uav]) {
+    RCLCPP_WARN(node_->get_logger(), "the %zu motors of %s do not pair with the %zu propellers of its FlightForge model, they keep FlightForge's default spin",
+                motors.size(), uav_name.c_str(), joints.size());
+    return;
+  }
+
+  multirotors_[uav] = multirotor;
+
+  std::string pairs;
+  for (size_t m = 0; m < motors.size(); m++) {
+    pairs += (m ? ", " : "") + std::string("motor ") + std::to_string(m + 1) + " -> " + description->joint_names[rotor_maps_[uav]->joint[m]] +
+             (rotor_maps_[uav]->sense[m] > 0 ? " ccw" : " cw");
+  }
+  RCLCPP_INFO(node_->get_logger(), "%s sends its rotor speeds: %s", uav_name.c_str(), pairs.c_str());
 }
 
 //}
@@ -1337,7 +1486,7 @@ void FlightforgeSimulator::checkForCrash(void) {
       continue;
     }
 
-    const double speed = uavs_[i]->getState().v.norm();
+    const double speed = uavs_[i]->getState().velocity.norm();
 
     if (ground_from_simulator_ && isLanding(collision->impact_point.z, surface_[i], speed, max_touchdown_speed)) {
       RCLCPP_INFO_THROTTLE(node_->get_logger(), *wall_clock_, 1000, "%s touched the ground at [%.2f, %.2f, %.2f], %.2f m/s", uav_names[i].c_str(),
@@ -1365,19 +1514,19 @@ void FlightforgeSimulator::crashUav(const size_t uav, const std::string& reason,
 
   uavs_[uav]->crash();
 
-  auto state  = uavs_[uav]->getState();
-  state.omega = Eigen::Vector3d::Zero();
+  auto state             = uavs_[uav]->getState();
+  state.angular_velocity = Eigen::Vector3d::Zero();
 
   if (hit_obstacle) {
 
     // the pose sweep held the airframe at the obstacle while the dynamics flew on into it
     if (const auto held = ff_robots_[uav]->GetState(); held && held->state.base) {
       const auto& p = held->state.base->position;
-      state.x       = Eigen::Vector3d(p.x, p.y, p.z);
+      state.position = Eigen::Vector3d(p.x, p.y, p.z);
     }
 
-    state.v(0) = 0.0;
-    state.v(1) = 0.0;
+    state.velocity(0) = 0.0;
+    state.velocity(1) = 0.0;
   }
 
   uavs_[uav]->setState(state);
@@ -1404,17 +1553,18 @@ void FlightforgeSimulator::crashUav(const size_t uav, const std::string& reason,
 void FlightforgeSimulator::settleCrashed(const size_t uav) {
 
   auto         state    = uavs_[uav]->getState();
-  const double ground_z = uavs_[uav]->getParams().ground_z;
+  const double ground_z = environment(uav).ground_z;
+  const auto&  R        = state.orientation;
 
-  if (state.x(2) > ground_z + 1e-3 || state.R(2, 2) > 0.9999) {
+  if (state.position(2) > ground_z + 1e-3 || R(2, 2) > 0.9999) {
     return;
   }
 
-  const double yaw = std::atan2(state.R(1, 0), state.R(0, 0));
+  const double yaw = std::atan2(R(1, 0), R(0, 0));
 
-  state.R = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-  state.v.setZero();
-  state.omega.setZero();
+  state.orientation = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  state.velocity.setZero();
+  state.angular_velocity.setZero();
 
   uavs_[uav]->setState(state);
 }
@@ -1503,6 +1653,8 @@ void FlightforgeSimulator::spawnRobot(const size_t uav, const std::string& frame
 
   ff_robots_.push_back(std::make_shared<flightforge::RobotClient>(ff_pose_sim_->SharedConnection(), *spawned));
 
+  mapRotorsOf(uav);
+
   if (!std::isfinite(surface)) {
     return;
   }
@@ -1531,13 +1683,51 @@ void FlightforgeSimulator::spawnRobot(const size_t uav, const std::string& frame
 
 //}
 
+/* loadEnvironment() //{ */
+
+bool FlightforgeSimulator::loadEnvironment(void) {
+
+  auto& pl = *param_loader_;
+
+  pl.loadParam("environment/g", environment_.g);
+  pl.loadParam("environment/air_density", environment_.air_density);
+  pl.loadParam("environment/water_density", environment_.water_density);
+  pl.loadParam("environment/ground_z", environment_.ground_z);
+  pl.loadMatrixStatic("environment/current", environment_.current);
+
+  return pl.loadedSuccessfully();
+}
+
+//}
+
+/* environment() //{ */
+
+// FlightForge's surface under the footprint replaces the flat ground
+mrs_dynamics_simulator::Environment FlightforgeSimulator::environment(const size_t uav) {
+
+  auto env = environment_;
+
+  if (ground_from_simulator_) {
+    env.ground_z = applied_ground_z_[uav];
+  } else if (!ground_enabled_) {
+    env.ground_z = -std::numeric_limits<double>::infinity();
+  }
+
+  return env;
+}
+
+//}
+
 /* groundPose() //{ */
 
 FlightforgeSimulator::GroundPose FlightforgeSimulator::groundPose(const size_t uav) {
 
   const auto state = uavs_[uav]->getState();
 
-  return GroundPose{state.x(0), state.x(1), state.x(2), std::atan2(state.R(1, 0), state.R(0, 0))};
+  const auto& p = state.position;
+  const auto& R = state.orientation;
+
+  return GroundPose{p(0), p(1), p(2), std::atan2(R(1, 0), R(0, 0))};
 }
 
 //}
@@ -1573,12 +1763,7 @@ void FlightforgeSimulator::applyGround(void) {
 
   for (size_t i = 0; i < uavs_.size(); i++) {
 
-    const double ground_z = std::isfinite(surface_[i]) ? surface_[i] + clearance_[i] : -std::numeric_limits<double>::infinity();
-
-    if (ground_z != applied_ground_z_[i]) {
-      uavs_[i]->setGroundZ(ground_z);
-      applied_ground_z_[i] = ground_z;
-    }
+    applied_ground_z_[i] = std::isfinite(surface_[i]) ? surface_[i] + clearance_[i] : -std::numeric_limits<double>::infinity();
   }
 }
 
@@ -1594,7 +1779,7 @@ void FlightforgeSimulator::groundWorker(void) {
   std::vector<int32_t>    robot_ids;
 
   for (size_t i = 0; i < uavs_.size(); i++) {
-    radius[i] = uavs_[i]->getParams().arm_length;
+    radius[i] = uavs_[i]->getCollisionRadius();
     robot_ids.insert(robot_ids.end(), kFootprintPoints, ff_robots_[i]->Id());
   }
 
@@ -1648,7 +1833,11 @@ void FlightforgeSimulator::groundWorker(void) {
 
 rclcpp::Time FlightforgeSimulator::ueWorldTimeToSimtime(const double ue_world_time) {
 
-  const double sim_time = ue_world_time + mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_);
+  double sim_time;
+  {
+    std::scoped_lock lock(mutex_ue_world_offset_);
+    sim_time = ue_clock_.toRos(ue_world_time);
+  }
 
   return rclcpp::Time(int64_t(std::max(0.0, sim_time) * 1e9), clock_->get_clock_type());
 }
@@ -1659,12 +1848,12 @@ rclcpp::Time FlightforgeSimulator::ueWorldTimeToSimtime(const double ue_world_ti
 
 /* sendStaticTf() //{ */
 
-void FlightforgeSimulator::sendStaticTf(const std::string& uav_name, const std::string& frame, const Mount& mount, bool optical) {
+void FlightforgeSimulator::sendStaticTf(const size_t uav, const std::string& frame, const Mount& mount, bool optical) {
 
   geometry_msgs::msg::TransformStamped tf;
 
   tf.header.stamp    = clock_->now();
-  tf.header.frame_id = uav_name + "/fcu";
+  tf.header.frame_id = body_frames_[uav];
   tf.child_frame_id  = frame;
 
   tf.transform.translation.x = mount.x;
@@ -1749,9 +1938,12 @@ void FlightforgeSimulator::registerCamera(size_t uav, CameraSensor s, const std:
     mrs_lib::PublisherHandlerOptions latched(node_);
     latched.qos = rclcpp::QoS(1).transient_local();
     s.ph_map    = mrs_lib::PublisherHandler<mrs_uav_flightforge_simulator::msg::InstanceMap>(latched, topic + "labels");
+    // the class id per pixel (FlightForge's alpha channel): mono8 ids and a colour view
+    s.ph_class       = it_->advertise(topic + "class/image_raw", 1);
+    s.ph_class_color = it_->advertise(topic + "class_color/image_raw", 1);
   }
 
-  sendStaticTf(uav_names[uav], s.frame, s.params.mount, true);
+  sendStaticTf(uav, s.frame, s.params.mount, true);
 
   cameras_[uav].push_back(std::move(s));
 }
@@ -1769,7 +1961,7 @@ void FlightforgeSimulator::registerFisheye(size_t uav, FisheyeSensor s, const st
   s.ph_image = it_->advertise(topic + "image_raw", 1);
   s.ph_info  = mrs_lib::PublisherHandler<sensor_msgs::msg::CameraInfo>(node_, topic + "camera_info");
 
-  sendStaticTf(uav_names[uav], s.frame, s.params.mount, true);
+  sendStaticTf(uav, s.frame, s.params.mount, true);
 
   fisheyes_[uav].push_back(std::move(s));
 }
@@ -1799,8 +1991,8 @@ void FlightforgeSimulator::registerStereo(size_t uav, StereoSensor s, const std:
   s.ph_info_left   = mrs_lib::PublisherHandler<sensor_msgs::msg::CameraInfo>(node_, topic + "left/camera_info");
   s.ph_info_right  = mrs_lib::PublisherHandler<sensor_msgs::msg::CameraInfo>(node_, topic + "right/camera_info");
 
-  sendStaticTf(uav_names[uav], s.frame_left, left, true);
-  sendStaticTf(uav_names[uav], s.frame_right, right, true);
+  sendStaticTf(uav, s.frame_left, left, true);
+  sendStaticTf(uav, s.frame_right, right, true);
 
   stereos_[uav].push_back(std::move(s));
 }
@@ -1823,7 +2015,7 @@ void FlightforgeSimulator::registerLidar(size_t uav, LidarSensor s, const std::s
                 uav_names[uav].c_str(), s.name.c_str(), topic.c_str());
   }
 
-  sendStaticTf(uav_names[uav], s.frame, s.params.mount, false);
+  sendStaticTf(uav, s.frame, s.params.mount, false);
 
   lidars_[uav].push_back(std::move(s));
 }
@@ -1952,7 +2144,7 @@ void FlightforgeSimulator::setupSensors(size_t uav) {
 
     s.ph_events = mrs_lib::PublisherHandler<event_camera_msgs::msg::EventPacket>(node_, "/" + uav_name + "/" + s.name + "/events");
 
-    sendStaticTf(uav_name, s.frame, s.params.mount, true);
+    sendStaticTf(uav, s.frame, s.params.mount, true);
 
     events_[uav].push_back(std::move(s));
   }
@@ -1988,7 +2180,7 @@ void FlightforgeSimulator::setupSensors(size_t uav) {
     s.connector = connectSensor(uav, s.name);
     s.ph_range  = mrs_lib::PublisherHandler<sensor_msgs::msg::Range>(node_, "/" + uav_name + "/" + s.name + "/range");
 
-    sendStaticTf(uav_name, s.frame, s.params.mount, false);
+    sendStaticTf(uav, s.frame, s.params.mount, false);
 
     rangefinders_[uav].push_back(std::move(s));
   }
@@ -2133,6 +2325,7 @@ void FlightforgeSimulator::setupDevices(size_t uav) {
 
           cfg->show_beams = false;
           cfg->frequency  = s.params.rate;
+          applyLidarEnvironment(s.params.environment, *cfg);
 
           if (const auto set = connector->SetLidarConfig(*cfg, sensor.id); !set) {
             failSetup(uav, "could not configure " + names[d] + "/lidar: " + set.error);
@@ -2288,7 +2481,7 @@ void FlightforgeSimulator::onShutdown(void) {
 
 /* mainTimerPeriod() //{ */
 
-// lockstep polls faster and paces itself on next_tick_wall_, as a Step already spends the wall time
+// lockstep polls faster and paces itself (LockstepPacer), as a Step already spends the wall time
 double FlightforgeSimulator::mainTimerPeriod(double rtf) const {
   return 1.0 / (_clock_rate_ * rtf * (lockstep_ ? 4.0 : 1.0));
 }
@@ -2298,6 +2491,8 @@ double FlightforgeSimulator::mainTimerPeriod(double rtf) const {
 /* stepSimulator() //{ */
 
 void FlightforgeSimulator::stepSimulator(const rclcpp::Time& sim_time) {
+
+  const double started = wall_clock_->now().seconds();
 
   updateUnrealPoses(false);
 
@@ -2318,8 +2513,7 @@ void FlightforgeSimulator::stepSimulator(const rclcpp::Time& sim_time) {
 
   {
     std::scoped_lock lock(mutex_ue_world_offset_);
-    ue_world_offset_       = sim_time.seconds() - step->sim_time;
-    ue_world_offset_valid_ = true;
+    ue_clock_.set(sim_time.seconds(), step->sim_time);
   }
 
   dispatchDueSensors(sim_time.seconds());
@@ -2328,6 +2522,8 @@ void FlightforgeSimulator::stepSimulator(const rclcpp::Time& sim_time) {
   if (!fetches_.wait(15.0)) {
     RCLCPP_WARN_THROTTLE(node_->get_logger(), *wall_clock_, 1000, "sensor fetches did not return within 15 s of a lockstep step");
   }
+
+  lockstep_pacer_.stepped(wall_clock_->now().seconds() - started);
 }
 
 //}
@@ -2386,7 +2582,7 @@ void FlightforgeSimulator::fetchCamera(size_t uav, size_t i) {
     return;
   }
 
-  if (stamp <= s.last_stamp || (!lockstep_ && !mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_valid_))) {
+  if (stamp <= s.last_stamp || (!lockstep_ && !ueClockValid())) {
     if (lockstep_) {
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *wall_clock_, 1000, "%s: %s returned no new frame", uav_names[uav].c_str(), s.name.c_str());
     }
@@ -2425,6 +2621,15 @@ void FlightforgeSimulator::fetchCamera(size_t uav, size_t i) {
   info.header = header;
   s.ph_info.publish(info);
 
+  if (s.type == SensorType::INSTANCE_SEG_CAMERA) {
+    if (const auto ids = toClassIds(*frame, s.info.width, s.info.height)) {
+      s.ph_class.publish(toClassImage(*ids, header));
+      s.ph_class_color.publish(toClassColorImage(*ids, header));
+    } else {
+      RCLCPP_WARN_THROTTLE(node_->get_logger(), *wall_clock_, 10000, "%s: %s frame has no class channel", uav_names[uav].c_str(), s.name.c_str());
+    }
+  }
+
   if (s.type == SensorType::INSTANCE_SEG_CAMERA && !s.map_published) {
     if (const auto entries = connector->GetInstanceSegMap(s.id)) {
       s.ph_map.publish(toInstanceMap(*entries, header));
@@ -2452,7 +2657,7 @@ void FlightforgeSimulator::fetchFisheye(size_t uav, size_t i) {
     return;
   }
 
-  if (got->stamp <= s.last_stamp || (!lockstep_ && !mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_valid_))) {
+  if (got->stamp <= s.last_stamp || (!lockstep_ && !ueClockValid())) {
     if (lockstep_) {
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *wall_clock_, 1000, "%s: %s returned no new frame", uav_names[uav].c_str(), s.name.c_str());
     }
@@ -2505,7 +2710,7 @@ void FlightforgeSimulator::fetchStereo(size_t uav, size_t i) {
     return;
   }
 
-  if (got->stamp <= s.last_stamp || (!lockstep_ && !mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_valid_))) {
+  if (got->stamp <= s.last_stamp || (!lockstep_ && !ueClockValid())) {
     if (lockstep_) {
       RCLCPP_WARN_THROTTLE(node_->get_logger(), *wall_clock_, 1000, "%s: %s returned no new frame", uav_names[uav].c_str(), s.name.c_str());
     }
@@ -2574,7 +2779,7 @@ void FlightforgeSimulator::fetchEvent(size_t uav, size_t i) {
   }
 
   // without the first time sync the stamp would be raw UE world time
-  if (events.stamp <= s.last_stamp || !mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_valid_)) {
+  if (events.stamp <= s.last_stamp || !ueClockValid()) {
     return;
   }
 
@@ -2607,7 +2812,7 @@ void FlightforgeSimulator::fetchLidar(size_t uav, size_t i) {
   }
 
   // without the first time sync the stamp would be raw world time
-  if (scan->stamp == s.last_stamp || (!lockstep_ && !mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_valid_))) {
+  if (scan->stamp == s.last_stamp || (!lockstep_ && !ueClockValid())) {
     return;
   }
 
@@ -2661,7 +2866,7 @@ void FlightforgeSimulator::fetchRangefinder(size_t uav, size_t i) {
     return;
   }
 
-  if (!lockstep_ && !mrs_lib::get_mutexed(mutex_ue_world_offset_, ue_world_offset_valid_)) {
+  if (!lockstep_ && !ueClockValid()) {
     return;
   }
 
